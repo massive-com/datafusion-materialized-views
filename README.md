@@ -3,6 +3,8 @@
 An implementation of incremental view maintenance & query rewriting for materialized views in DataFusion.
 
 A **materialized view** is a view whose query has been pre-computed and saved for later use. This can drastically speed up workloads by pre-computing at least a large fragment of a user-provided query. Furthermore, by implementing a _view matching_ algorithm, we can implement an optimizer that rewrites queries to automatically make use of materialized views where possible and beneficial, a concept known as _query rewriting_.
+If your application relies on matching beneath a custom logical extension,
+register its type with `ViewMatcher::allow_matching_below_extension`.
 
 Efficiently maintaining the up-to-dateness of a materialized view is a problem known as _incremental view maintenance_. It is a hard problem in general, but we make some simplifying assumptions:
 
