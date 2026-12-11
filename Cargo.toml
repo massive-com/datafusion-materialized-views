@@ -37,14 +37,14 @@ arrow = "60.1.0"
 arrow-schema = "60.1.0"
 async-trait = "0.1.89"
 dashmap = "6"
-datafusion = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-functions = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-functions-aggregate = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-optimizer = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
-datafusion-physical-plan = { git = "https://github.com/massive-com/arrow-datafusion", rev = "5ffaf3d27bab7cf1a1803714d191c16bf737a80e" }
+datafusion = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-common = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-functions = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-functions-aggregate = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-optimizer = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-expr = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
+datafusion-physical-plan = { git = "https://github.com/massive-com/arrow-datafusion", rev = "6db838a31f8638bc6bd72ff3dce9ce8455cbe2c1" }
 futures = "0.3"
 itertools = "0.14"
 log = "0.4"
