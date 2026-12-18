@@ -526,8 +526,17 @@ fn construct_target_path_from_static_partition_columns(
 ///
 /// The purpose is to be as aggressive as possible with projection pushdown at the sacrifice of exactness.
 fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> Result<LogicalPlan> {
+    // Filters above a join can determine which ON columns survive pruning.
+    // Below an outer join, extra matches can eliminate null-extended rows.
+    // Keep the existing column expansion policy for the entire plan in either case.
+    let has_join = plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?;
+    prune_plan(plan, indices, has_join)
+}
+
+fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Result<LogicalPlan> {
     use datafusion_expr::logical_plan::*;
 
+    let prune_child = |input, indices: &HashSet<usize>| prune_plan(input, indices, has_join);
     let plan_formatted = format!("{}", plan.display());
     match plan {
         LogicalPlan::Projection(Projection { expr, input, .. }) => {
@@ -545,15 +554,14 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
 
             Projection::try_new(
                 new_exprs,
-                pushdown_projection_inexact(Arc::unwrap_or_clone(input), &child_indices)
-                    .map(Arc::new)?,
+                prune_child(Arc::unwrap_or_clone(input), &child_indices).map(Arc::new)?,
             )
             .map(LogicalPlan::Projection)
         }
         LogicalPlan::Filter(ref filter) => {
             let mut indices = indices.clone();
 
-            let new_filter = widen_filter(&filter.predicate, &mut indices, &plan)?;
+            let new_filter = widen_filter(&filter.predicate, &mut indices, &plan, has_join)?;
 
             let filter = match plan {
                 LogicalPlan::Filter(filter) => filter,
@@ -562,8 +570,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
 
             Filter::try_new(
                 new_filter,
-                pushdown_projection_inexact(Arc::unwrap_or_clone(filter.input), &indices)
-                    .map(Arc::new)?,
+                prune_child(Arc::unwrap_or_clone(filter.input), &indices).map(Arc::new)?,
             )
             .map(LogicalPlan::Filter)
         }
@@ -576,7 +583,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
                 return internal_err!("Can't push down projection through window functions");
             }
 
-            pushdown_projection_inexact(Arc::unwrap_or_clone(input), indices)
+            prune_child(Arc::unwrap_or_clone(input), indices)
         }
         LogicalPlan::Aggregate(Aggregate {
             input, group_expr, ..
@@ -601,8 +608,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
 
             Projection::try_new(
                 new_exprs,
-                pushdown_projection_inexact(Arc::unwrap_or_clone(input), &child_indices)
-                    .map(Arc::new)?,
+                prune_child(Arc::unwrap_or_clone(input), &child_indices).map(Arc::new)?,
             )
             .map(LogicalPlan::Projection)
         }
@@ -624,7 +630,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             let filter = join
                 .filter
                 .as_ref()
-                .map(|f| widen_filter(f, &mut indices, &plan))
+                .map(|f| widen_filter(f, &mut indices, &plan, has_join))
                 .transpose()?;
 
             let (mut left_child_indices, mut right_child_indices) =
@@ -656,12 +662,14 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
                 _ => unreachable!(),
             };
 
-            let left =
-                pushdown_projection_inexact(Arc::unwrap_or_clone(join.left), &left_child_indices)
-                    .map(Arc::new)?;
-            let right =
-                pushdown_projection_inexact(Arc::unwrap_or_clone(join.right), &right_child_indices)
-                    .map(Arc::new)?;
+            let left = Arc::new(prune_child(
+                Arc::unwrap_or_clone(join.left),
+                &left_child_indices,
+            )?);
+            let right = Arc::new(prune_child(
+                Arc::unwrap_or_clone(join.right),
+                &right_child_indices,
+            )?);
 
             let schema = project_dfschema(join.schema.as_ref(), &indices).map(Arc::new)?;
 
@@ -679,7 +687,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             let inputs = inputs
                 .into_iter()
                 .map(Arc::unwrap_or_clone)
-                .map(|plan| pushdown_projection_inexact(plan, indices))
+                .map(|plan| prune_child(plan, indices))
                 .map_ok(Arc::new)
                 .collect::<Result<Vec<_>>>()?;
 
@@ -693,7 +701,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             let filters = scan
                 .filters
                 .iter()
-                .map(|f| widen_filter(f, &mut indices, &plan))
+                .map(|f| widen_filter(f, &mut indices, &plan, has_join))
                 .collect::<Result<Vec<_>>>()?;
 
             let new_projection = scan
@@ -732,13 +740,13 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             schema: project_dfschema(schema.as_ref(), indices).map(Arc::new)?,
         })),
         LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => SubqueryAlias::try_new(
-            pushdown_projection_inexact(Arc::unwrap_or_clone(input), indices).map(Arc::new)?,
+            prune_child(Arc::unwrap_or_clone(input), indices).map(Arc::new)?,
             alias,
         )
         .map(LogicalPlan::SubqueryAlias),
         LogicalPlan::Limit(Limit { input, .. }) | LogicalPlan::Sort(Sort { input, .. }) => {
             // Ignore sorts/limits entirely and remove them from the plan
-            pushdown_projection_inexact(Arc::unwrap_or_clone(input), indices)
+            prune_child(Arc::unwrap_or_clone(input), indices)
         }
         LogicalPlan::Values(Values { schema, values }) => {
             let schema = project_dfschema(&schema, indices).map(Arc::new)?;
@@ -755,7 +763,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             Ok(LogicalPlan::Values(Values { schema, values }))
         }
         LogicalPlan::Distinct(Distinct::All(input)) => {
-            pushdown_projection_inexact(Arc::unwrap_or_clone(input), indices)
+            prune_child(Arc::unwrap_or_clone(input), indices)
                 .map(Arc::new)
                 .map(Distinct::All)
                 .map(LogicalPlan::Distinct)
@@ -803,7 +811,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
             // Related PR: https://github.com/apache/datafusion/pull/16632, after that we must
             // also check for empty exec columns here.
             if columns_to_unnest.is_empty() {
-                return LogicalPlanBuilder::from(pushdown_projection_inexact(
+                return LogicalPlanBuilder::from(prune_child(
                     Arc::unwrap_or_clone(unnest.input),
                     &child_indices,
                 )?)
@@ -816,7 +824,7 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
                 .build();
             }
 
-            let unnested = LogicalPlanBuilder::from(pushdown_projection_inexact(
+            let unnested = LogicalPlanBuilder::from(prune_child(
                 Arc::unwrap_or_clone(unnest.input),
                 &child_indices,
             )?)
@@ -892,10 +900,24 @@ fn widen_filter(
     predicate: &Expr,
     indices: &mut HashSet<usize>,
     parent: &LogicalPlan,
+    expand_join_columns: bool,
 ) -> Result<Expr> {
     let conjunctions = split_conjunction(predicate);
 
     conjunctions.into_iter().try_fold(lit(true), |a, b| {
+        if !expand_join_columns {
+            // A pushed filter may reference unprojected columns. Drop a mixed OR
+            // as a whole: keeping only one branch could exclude valid files.
+            let columns = b.column_refs();
+            let retained = !columns.is_empty()
+                && columns.iter().all(|c| {
+                    parent
+                        .schema()
+                        .maybe_index_of_column(c)
+                        .is_some_and(|i| indices.contains(&i))
+                });
+            return Ok(if retained { a.and(b.clone()) } else { a });
+        }
         Ok(if expr_is_relevant(b, indices, parent)? {
             add_all_columns_to_indices(b, indices, parent)?;
             a.and(b.clone())

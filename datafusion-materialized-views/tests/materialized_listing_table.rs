@@ -203,6 +203,154 @@ async fn setup() -> Result<TestContext> {
     Ok(TestContext { _dir: dir, ctx })
 }
 
+// Integration tests exercise ObjectStoreRowMetadataSource's production partition guard.
+#[tokio::test]
+async fn mixed_filter_dependencies() -> Result<()> {
+    use datafusion::datasource::provider_as_source;
+    use datafusion_expr::{lit, TableScanBuilder};
+
+    let ctx = setup().await?;
+    for table in ["trades_v2", "trades_v3"] {
+        for date in ["2022-12-30", "2022-12-31", "2023-01-01"] {
+            let dir = ctx._dir.path().join(format!("{table}/date={date}"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(
+                dir.join("part.csv"),
+                format!("sip_timestamp\n{date}T10:00:00\n"),
+            )?;
+        }
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE {table} (sip_timestamp TIMESTAMP, date TEXT)
+             STORED AS CSV PARTITIONED BY (date) LOCATION 'file:///{table}/'"
+        ))
+        .await?;
+    }
+
+    let union = ctx.sql(
+        "SELECT date FROM (
+            SELECT date, sip_timestamp AS ts FROM trades_v2 WHERE date < '2023-01-01'
+            UNION ALL
+            SELECT date, sip_timestamp AS ts FROM trades_v3 WHERE date >= '2023-01-01'
+         ) trades_union_v1
+         WHERE date >= '2022-12-31' AND (date >= '2023-01-01' OR date_part('hour', ts) BETWEEN 9 AND 16)"
+    ).await?.into_unoptimized_plan();
+
+    // Pushed filters can reference columns absent from the scan projection.
+    let scan = TableScanBuilder::new(
+        "trades_v2",
+        provider_as_source(ctx.table_provider("trades_v2").await?),
+    )
+    .with_projection(Some(vec![1]))
+    .with_filters(vec![
+        col("date").gt_eq(lit("2022-12-31")),
+        col("date")
+            .gt_eq(lit("2023-01-01"))
+            .or(col("sip_timestamp").is_not_null()),
+    ])
+    .build()?;
+
+    let register_mv = |name: &'static str, query| -> Result<()> {
+        let mv = MaterializedListingTable::try_new(MaterializedListingConfig {
+            table_path: ListingTableUrl::parse("file:///mv/")?,
+            query,
+            options: Some(MaterializedListingOptions {
+                file_extension: ".parquet".into(),
+                format: Arc::<ParquetFormat>::default(),
+                table_partition_cols: vec!["date".into()],
+                file_sort_order: vec![],
+            }),
+        })?;
+        ctx.register_table(name, Arc::new(mv))?;
+        Ok(())
+    };
+
+    for (name, query, second_source) in [
+        ("ordinary", union, "trades_v3"),
+        ("pushed", LogicalPlan::TableScan(scan), "trades_v2"),
+    ] {
+        register_mv(name, query)?;
+        let batches = ctx
+            .sql(&format!(
+                "SELECT target, source_uri FROM mv_dependencies('{name}') ORDER BY target"
+            ))
+            .await?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(&[
+            "+-----------------------------+--------------------------------------------+",
+            "| target                      | source_uri                                 |",
+            "+-----------------------------+--------------------------------------------+",
+            "| file:///mv/date=2022-12-31/ | file:///trades_v2/date=2022-12-31/part.csv |",
+            &format!("| file:///mv/date=2023-01-01/ | file:///{second_source}/date=2023-01-01/part.csv |"),
+            "+-----------------------------+--------------------------------------------+",
+        ], &batches);
+    }
+
+    // Extra matches on the right would eliminate the five unmatched targets.
+    let outer = ctx
+        .sql(
+            "SELECT coalesce(r.date, l.date) AS date FROM t1 l
+         LEFT JOIN (SELECT date FROM t1 WHERE date = '2023-01-02' OR feed = 'B') r
+         ON l.date = r.date WHERE r.date IS NULL",
+        )
+        .await?
+        .into_unoptimized_plan();
+    register_mv("unmatched", outer)?;
+    assert_eq!(
+        ctx.sql("SELECT DISTINCT target FROM mv_dependencies('unmatched')")
+            .await?
+            .count()
+            .await?,
+        5
+    );
+
+    // The filter above the join keeps feed in the projection, which in turn
+    // keeps the inequality in ON. Without it every left row would match.
+    let above_join = ctx
+        .sql(
+            "SELECT coalesce(r.date, l.date) AS date FROM t1 l
+         LEFT JOIN t1 r ON l.date = r.date AND l.feed <> r.feed
+         WHERE r.date IS NULL AND (l.date = '2023-01-01' OR l.feed = 'B')",
+        )
+        .await?
+        .into_unoptimized_plan();
+    register_mv("above_join", above_join)?;
+    let targets = ctx
+        .sql("SELECT DISTINCT target FROM mv_dependencies('above_join') ORDER BY target")
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        &[
+            "+-----------------------------+",
+            "| target                      |",
+            "+-----------------------------+",
+            "| file:///mv/date=2023-01-01/ |",
+            "| file:///mv/date=2023-01-02/ |",
+            "+-----------------------------+",
+        ],
+        &targets
+    );
+
+    // The same data column cannot be discarded when it defines the target.
+    let required = ctx
+        .sql("SELECT CAST(sip_timestamp AS DATE) AS date FROM trades_v2")
+        .await?
+        .into_unoptimized_plan();
+    register_mv("required_key", required)?;
+    let err = ctx
+        .sql("SELECT * FROM mv_dependencies('required_key')")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "non-partition column from source table 'datafusion.public.trades_v2': sip_timestamp"
+        ),
+        "{err}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_materialized_listing_table_incremental_maintenance() -> Result<()> {
     let ctx = setup().await.context("setup")?;
