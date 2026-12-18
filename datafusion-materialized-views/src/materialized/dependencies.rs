@@ -526,17 +526,17 @@ fn construct_target_path_from_static_partition_columns(
 ///
 /// The purpose is to be as aggressive as possible with projection pushdown at the sacrifice of exactness.
 fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> Result<LogicalPlan> {
-    prune_plan(plan, indices, false)
+    // Filters above a join can determine which ON columns survive pruning.
+    // Below an outer join, extra matches can eliminate null-extended rows.
+    // Keep the existing column expansion policy for the entire plan in either case.
+    let has_join = plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?;
+    prune_plan(plan, indices, has_join)
 }
 
-fn prune_plan(
-    plan: LogicalPlan,
-    indices: &HashSet<usize>,
-    nullable_side: bool,
-) -> Result<LogicalPlan> {
+fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Result<LogicalPlan> {
     use datafusion_expr::logical_plan::*;
 
-    let prune_child = |input, indices: &HashSet<usize>| prune_plan(input, indices, nullable_side);
+    let prune_child = |input, indices: &HashSet<usize>| prune_plan(input, indices, has_join);
     let plan_formatted = format!("{}", plan.display());
     match plan {
         LogicalPlan::Projection(Projection { expr, input, .. }) => {
@@ -561,7 +561,7 @@ fn prune_plan(
         LogicalPlan::Filter(ref filter) => {
             let mut indices = indices.clone();
 
-            let new_filter = widen_filter(&filter.predicate, &mut indices, &plan, nullable_side)?;
+            let new_filter = widen_filter(&filter.predicate, &mut indices, &plan, has_join)?;
 
             let filter = match plan {
                 LogicalPlan::Filter(filter) => filter,
@@ -630,7 +630,7 @@ fn prune_plan(
             let filter = join
                 .filter
                 .as_ref()
-                .map(|f| widen_filter(f, &mut indices, &plan, true))
+                .map(|f| widen_filter(f, &mut indices, &plan, has_join))
                 .transpose()?;
 
             let (mut left_child_indices, mut right_child_indices) =
@@ -662,17 +662,13 @@ fn prune_plan(
                 _ => unreachable!(),
             };
 
-            // Extra matches can remove null-extended rows. Preserve the join's
-            // filter policy throughout each nullable subtree, including nested joins.
-            let left = Arc::new(prune_plan(
+            let left = Arc::new(prune_child(
                 Arc::unwrap_or_clone(join.left),
                 &left_child_indices,
-                nullable_side || matches!(join_type, JoinType::Right | JoinType::Full),
             )?);
-            let right = Arc::new(prune_plan(
+            let right = Arc::new(prune_child(
                 Arc::unwrap_or_clone(join.right),
                 &right_child_indices,
-                nullable_side || matches!(join_type, JoinType::Left | JoinType::Full),
             )?);
 
             let schema = project_dfschema(join.schema.as_ref(), &indices).map(Arc::new)?;
@@ -705,7 +701,7 @@ fn prune_plan(
             let filters = scan
                 .filters
                 .iter()
-                .map(|f| widen_filter(f, &mut indices, &plan, nullable_side))
+                .map(|f| widen_filter(f, &mut indices, &plan, has_join))
                 .collect::<Result<Vec<_>>>()?;
 
             let new_projection = scan

@@ -304,6 +304,34 @@ async fn mixed_filter_dependencies() -> Result<()> {
         5
     );
 
+    // The filter above the join keeps feed in the projection, which in turn
+    // keeps the inequality in ON. Without it every left row would match.
+    let above_join = ctx
+        .sql(
+            "SELECT coalesce(r.date, l.date) AS date FROM t1 l
+         LEFT JOIN t1 r ON l.date = r.date AND l.feed <> r.feed
+         WHERE r.date IS NULL AND (l.date = '2023-01-01' OR l.feed = 'B')",
+        )
+        .await?
+        .into_unoptimized_plan();
+    register_mv("above_join", above_join)?;
+    let targets = ctx
+        .sql("SELECT DISTINCT target FROM mv_dependencies('above_join') ORDER BY target")
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        &[
+            "+-----------------------------+",
+            "| target                      |",
+            "+-----------------------------+",
+            "| file:///mv/date=2023-01-01/ |",
+            "| file:///mv/date=2023-01-02/ |",
+            "+-----------------------------+",
+        ],
+        &targets
+    );
+
     // The same data column cannot be discarded when it defines the target.
     let required = ctx
         .sql("SELECT CAST(sip_timestamp AS DATE) AS date FROM trades_v2")
