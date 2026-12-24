@@ -51,8 +51,8 @@ use datafusion_common::{
     Column as DFColumn, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::{
-    col, lit, utils::split_conjunction, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
-    TableScan, TableScanBuilder,
+    col, lit, utils::split_conjunction, Expr, GroupingSet, Join, JoinType, LogicalPlan,
+    LogicalPlanBuilder, TableScan, TableScanBuilder,
 };
 use datafusion_functions::string::expr_fn::{concat, concat_ws};
 use datafusion_functions_aggregate::array_agg::array_agg;
@@ -637,9 +637,10 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, mode: Pruning) -> Res
                 return internal_err!("Can't push down projection through aggregate functions");
             }
 
-            // A global aggregate produces a row even on empty input. Preserve that
-            // match without inventing a source file, or losing files on nonempty input.
-            if num_group_exprs == 0 && has_join {
+            // An aggregate that groups by the empty set, like a global aggregate or
+            // a ROLLUP, produces a row even on empty input. Preserve that match
+            // without inventing a source file, or losing files on nonempty input.
+            if indices.is_empty() && has_join && groups_by_empty_set(&group_expr) {
                 let input = prune_child(Arc::unwrap_or_clone(input), indices)?;
                 return LogicalPlanBuilder::empty(true)
                     .join_on(input, JoinType::Left, [lit(true)])?
@@ -924,6 +925,18 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, mode: Pruning) -> Res
         _ => internal_err!("Unsupported logical plan node: {}", plan.display()),
     }
     .map_err(|e| e.context(format!("plan: \n{plan_formatted}")))
+}
+
+/// Whether one of the aggregate's grouping sets is empty: a global aggregate,
+/// `ROLLUP`, `CUBE`, or `GROUPING SETS` that list `()`.
+fn groups_by_empty_set(group_expr: &[Expr]) -> bool {
+    match group_expr {
+        [] => true,
+        // DataFusion merges several grouping sets into one when it builds an aggregate.
+        [Expr::GroupingSet(GroupingSet::GroupingSets(sets))] => sets.iter().any(Vec::is_empty),
+        [Expr::GroupingSet(_)] => true,
+        _ => false,
+    }
 }
 
 fn is_cross_join(join: &Join) -> bool {

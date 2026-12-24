@@ -281,10 +281,18 @@ async fn join_dependencies() -> Result<()> {
             "rates",
             12,
         ),
-        // A global aggregate yields a row even when its table has no files.
+        // A global aggregate yields a row even when its table has no files,
         (
             "no_input",
             "SELECT l.date FROM t1 l JOIN (SELECT COUNT(*) AS n FROM no_files) r ON l.num > r.n",
+            "t1",
+            6,
+        ),
+        // and so does the grand total of a ROLLUP.
+        (
+            "no_input_rollup",
+            "SELECT l.date FROM t1 l JOIN (SELECT COUNT(*) AS n FROM no_files GROUP BY ROLLUP (num)) r
+             ON l.num > r.n",
             "t1",
             6,
         ),
