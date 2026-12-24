@@ -267,6 +267,13 @@ async fn join_dependencies() -> Result<()> {
             "rates",
             12,
         ),
+        // Once optimized, the scan of rates holds this filter and no longer projects `feed`.
+        (
+            "pushed",
+            "SELECT l.date FROM t1 l CROSS JOIN rates r WHERE r.feed = 'A'",
+            "rates",
+            12,
+        ),
         // An unused cross join input is not a dependency,
         (
             "unused",

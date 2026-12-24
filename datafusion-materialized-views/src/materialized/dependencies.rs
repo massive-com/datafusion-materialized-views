@@ -759,6 +759,19 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, mode: Pruning) -> Res
             }))
         }
         LogicalPlan::TableScan(ref scan) => {
+            // A pushed filter may read columns the scan does not project. Resolve
+            // it against the whole table, then restore the columns the scan returned.
+            if has_join && !scan.filters.is_empty() && scan.projection.is_some() {
+                let full = TableScanBuilder::from(scan.clone())
+                    .with_projection(None)
+                    .build()?;
+                let projection = Projection::new_from_schema(
+                    Arc::new(LogicalPlan::TableScan(full)),
+                    Arc::clone(&scan.projected_schema),
+                );
+                return prune_child(LogicalPlan::Projection(projection), indices);
+            }
+
             let mut indices = indices.clone();
             let filters = scan
                 .filters
