@@ -51,11 +51,14 @@ use datafusion_common::{
     Column as DFColumn, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::{
-    col, lit, utils::split_conjunction, Expr, LogicalPlan, LogicalPlanBuilder, TableScan,
-    TableScanBuilder,
+    col, lit, utils::split_conjunction, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
+    TableScan, TableScanBuilder,
 };
 use datafusion_functions::string::expr_fn::{concat, concat_ws};
 use datafusion_functions_aggregate::array_agg::array_agg;
+use datafusion_optimizer::{
+    optimize_projections::OptimizeProjections, OptimizerContext, OptimizerRule,
+};
 use itertools::{Either, Itertools};
 use std::{collections::HashSet, sync::Arc};
 
@@ -530,13 +533,53 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
     // Below an outer join, extra matches can eliminate null-extended rows.
     // Keep the existing column expansion policy for the entire plan in either case.
     let has_join = plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(_))))?;
-    prune_plan(plan, indices, has_join)
+    // Whether a cross join input is unused depends on every column the original
+    // query reads, payload and filters included. Let DataFusion trace them before
+    // inexact pruning discards that information.
+    let has_cross_join =
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(join) if is_cross_join(join))))?;
+    let plan = if has_cross_join {
+        OptimizeProjections::new()
+            .rewrite(plan, &OptimizerContext::new())?
+            .data
+    } else {
+        plan
+    };
+    let mode = if has_join {
+        Pruning::Join
+    } else {
+        Pruning::Standalone
+    };
+    prune_plan(plan, indices, mode)
 }
 
-fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Result<LogicalPlan> {
+/// What `prune_plan` may drop from the plan it walks.
+#[derive(Clone, Copy, PartialEq)]
+enum Pruning {
+    /// The plan has no join. A scan left without columns contributes no files.
+    Standalone,
+    /// The plan has a join. Every scan keeps its files, except the unused input
+    /// of a cross join.
+    Join,
+    /// Below an aggregate function, window or limit in a plan with a join. The row
+    /// count of an unused cross join input changes the result, so it keeps its files.
+    Multiplicity,
+}
+
+fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, mode: Pruning) -> Result<LogicalPlan> {
     use datafusion_expr::logical_plan::*;
 
-    let prune_child = |input, indices: &HashSet<usize>| prune_plan(input, indices, has_join);
+    let mode = match (&plan, mode) {
+        // DISTINCT is an aggregate without aggregate functions and ignores row counts.
+        (LogicalPlan::Aggregate(aggregate), Pruning::Join) if !aggregate.aggr_expr.is_empty() => {
+            Pruning::Multiplicity
+        }
+        (LogicalPlan::Window(_) | LogicalPlan::Limit(_), Pruning::Join) => Pruning::Multiplicity,
+        (LogicalPlan::Sort(sort), Pruning::Join) if sort.fetch.is_some() => Pruning::Multiplicity,
+        _ => mode,
+    };
+    let has_join = mode != Pruning::Standalone;
+    let prune_child = |input, indices: &HashSet<usize>| prune_plan(input, indices, mode);
     let plan_formatted = format!("{}", plan.display());
     match plan {
         LogicalPlan::Projection(Projection { expr, input, .. }) => {
@@ -594,6 +637,16 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Re
                 return internal_err!("Can't push down projection through aggregate functions");
             }
 
+            // A global aggregate produces a row even on empty input. Preserve that
+            // match without inventing a source file, or losing files on nonempty input.
+            if num_group_exprs == 0 && has_join {
+                let input = prune_child(Arc::unwrap_or_clone(input), indices)?;
+                return LogicalPlanBuilder::empty(true)
+                    .join_on(input, JoinType::Left, [lit(true)])?
+                    .project(Vec::<Expr>::new())?
+                    .build();
+            }
+
             let new_exprs = group_expr
                 .into_iter()
                 .enumerate()
@@ -613,6 +666,14 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Re
             .map(LogicalPlan::Projection)
         }
         LogicalPlan::Join(ref join) => {
+            if mode == Pruning::Join && is_cross_join(join) {
+                if let Some(source) = cross_join_source(join) {
+                    // Keep the join's output projection so the metadata column from
+                    // a bare scan gets the same unqualified alias as other inputs.
+                    let projection = Projection::new_from_schema(source, Arc::clone(&join.schema));
+                    return prune_child(LogicalPlan::Projection(projection), indices);
+                }
+            }
             let join_type = join.join_type;
             match join_type {
                 JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full => {}
@@ -718,7 +779,8 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Re
                 _ => unreachable!(),
             };
 
-            if new_projection.is_empty() {
+            // A join input with no remaining keys still contributes source files.
+            if new_projection.is_empty() && !has_join {
                 return Ok(LogicalPlan::EmptyRelation(EmptyRelation {
                     produce_one_row: true,
                     schema: Arc::new(DFSchema::empty()),
@@ -862,6 +924,34 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, has_join: bool) -> Re
         _ => internal_err!("Unsupported logical plan node: {}", plan.display()),
     }
     .map_err(|e| e.context(format!("plan: \n{plan_formatted}")))
+}
+
+fn is_cross_join(join: &Join) -> bool {
+    join.join_type == JoinType::Inner
+        && join.on.is_empty()
+        && matches!(
+            join.filter,
+            None | Some(Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+        )
+}
+
+/// Returns the input that supplies every column of a cross join, when the other
+/// input is unused. The files of an unused input are not dependencies.
+fn cross_join_source(join: &Join) -> Option<Arc<LogicalPlan>> {
+    let used = |side: &LogicalPlan| !side.schema().fields().is_empty();
+    let (source, unused) = match (used(&join.left), used(&join.right)) {
+        (true, false) => (&join.left, &join.right),
+        (false, true) => (&join.right, &join.left),
+        _ => return None,
+    };
+    // Only a bare scan is unused. A filter or limit on that side still affects
+    // the query, whether or not it was pushed into the scan.
+    let mut unused = unused.as_ref();
+    while let LogicalPlan::SubqueryAlias(alias) = unused {
+        unused = &alias.input;
+    }
+    matches!(unused, LogicalPlan::TableScan(scan) if scan.filters.is_empty() && scan.fetch.is_none())
+        .then(|| Arc::clone(source))
 }
 
 /// 'Widen' a filter, i.e. given a predicate P,
