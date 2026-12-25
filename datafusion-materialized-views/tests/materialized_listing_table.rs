@@ -323,6 +323,22 @@ async fn join_dependencies() -> Result<()> {
         }
     }
 
+    // The optimizer proves the aggregate's input empty. Its grand total matches no date,
+    // so every date keeps its unmatched row and passes the filter.
+    let unmatched = ctx
+        .sql(
+            "SELECT l.date FROM t1 l
+             LEFT JOIN (
+                SELECT 'x' AS tag, COUNT(*) AS n FROM no_files WHERE false GROUP BY ROLLUP (num)
+             ) r ON l.num = r.n
+             WHERE r.tag IS NULL OR l.date = '2023-01-01'",
+        )
+        .await?
+        .into_optimized_plan()?;
+    ctx.register_date_mv("empty_total", unmatched)?;
+    let targets = "SELECT DISTINCT target FROM mv_dependencies('empty_total')";
+    assert_eq!(ctx.sql(targets).await?.count().await?, 6);
+
     // Every date was built before feed B is rewritten, so the rewrite makes all of them stale.
     let built = SystemTime::now() + Duration::from_secs(60);
     let dates = [
