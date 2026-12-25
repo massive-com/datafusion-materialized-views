@@ -15,7 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::{borrow::Cow, collections::HashMap, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs::File,
+    ops::Deref,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{bail, Context, Result};
 use arrow::{array::StringArray, compute::concat_batches, util::pretty};
@@ -203,6 +210,166 @@ async fn setup() -> Result<TestContext> {
     Ok(TestContext { _dir: dir, ctx })
 }
 
+impl TestContext {
+    /// Registers `query` as a materialized view partitioned by `date`.
+    fn register_date_mv(&self, name: &str, query: LogicalPlan) -> Result<()> {
+        let mv = MaterializedListingTable::try_new(MaterializedListingConfig {
+            table_path: ListingTableUrl::parse("file:///mv/")?,
+            query,
+            options: Some(MaterializedListingOptions {
+                file_extension: ".parquet".into(),
+                format: Arc::<ParquetFormat>::default(),
+                table_partition_cols: vec!["date".into()],
+                file_sort_order: vec![],
+            }),
+        })?;
+        self.register_table(name, Arc::new(mv))?;
+        Ok(())
+    }
+}
+
+// A join input stays a dependency when none of its join keys can be read from file paths.
+#[tokio::test]
+async fn join_dependencies() -> Result<()> {
+    let ctx = setup().await?;
+    for (table, files) in [("rates", vec![("A", 1), ("B", 2)]), ("no_files", vec![])] {
+        std::fs::create_dir_all(ctx._dir.path().join(table))?;
+        for (feed, num) in files {
+            let dir = ctx._dir.path().join(format!("{table}/feed={feed}"));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("part.csv"), format!("num\n{num}\n"))?;
+        }
+        ctx.sql(&format!(
+            "CREATE EXTERNAL TABLE {table} (num INTEGER, feed CHAR)
+             STORED AS CSV PARTITIONED BY (feed) LOCATION 'file:///{table}/'"
+        ))
+        .await?;
+    }
+
+    // t1 has six dates and rates has two files. `num` is a data column, so nothing
+    // here can tell which rates file a date reads: each date depends on both or neither.
+    for (name, sql, source, pairs) in [
+        (
+            "data_key",
+            "SELECT l.date, r.num FROM t1 l LEFT JOIN rates r ON l.num = r.num",
+            "rates",
+            12,
+        ),
+        (
+            "payload",
+            "SELECT l.date, r.num FROM t1 l CROSS JOIN rates r",
+            "rates",
+            12,
+        ),
+        (
+            "filtered",
+            "SELECT l.date FROM t1 l CROSS JOIN rates r WHERE r.num > 0",
+            "rates",
+            12,
+        ),
+        // An unused cross join input is not a dependency,
+        (
+            "unused",
+            "SELECT l.date FROM t1 l CROSS JOIN rates r",
+            "rates",
+            0,
+        ),
+        // unless its row count reaches the result.
+        (
+            "counted",
+            "SELECT l.date, COUNT(*) FROM t1 l CROSS JOIN rates r GROUP BY l.date",
+            "rates",
+            12,
+        ),
+        // A global aggregate yields a row even when its table has no files,
+        (
+            "no_input",
+            "SELECT l.date FROM t1 l JOIN (SELECT COUNT(*) AS n FROM no_files) r ON l.num > r.n",
+            "t1",
+            6,
+        ),
+        // and so does the grand total of a ROLLUP.
+        (
+            "no_input_rollup",
+            "SELECT l.date FROM t1 l JOIN (SELECT COUNT(*) AS n FROM no_files GROUP BY ROLLUP (num)) r
+             ON l.num > r.n",
+            "t1",
+            6,
+        ),
+    ] {
+        let df = ctx.sql(sql).await?;
+        for (suffix, query) in [
+            ("raw", df.clone().into_unoptimized_plan()),
+            ("optimized", df.into_optimized_plan()?),
+        ] {
+            let mv = format!("{name}_{suffix}");
+            ctx.register_date_mv(&mv, query)?;
+            let count = ctx
+                .sql(&format!(
+                    "SELECT DISTINCT target, source_uri FROM mv_dependencies('{mv}')
+                     WHERE source_table_name = '{source}'"
+                ))
+                .await?
+                .count()
+                .await?;
+            assert_eq!(count, pairs, "{mv}");
+        }
+    }
+
+    // A subplan optimized on its own holds its filter inside the scan. Tracing which
+    // columns the query reads must keep `feed`, which only that filter uses.
+    let filtered = ctx
+        .sql("SELECT * FROM rates WHERE feed = 'A'")
+        .await?
+        .into_optimized_plan()?;
+    let pushed = LogicalPlanBuilder::from(ctx.table("t1").await?.into_unoptimized_plan())
+        .cross_join(filtered)?
+        .project(vec![col("t1.date")])?
+        .build()?;
+    ctx.register_date_mv("pushed", pushed)?;
+    let pairs = "SELECT DISTINCT target, source_uri FROM mv_dependencies('pushed')
+                 WHERE source_table_name = 'rates'";
+    assert_eq!(ctx.sql(pairs).await?.count().await?, 12);
+
+    // The optimizer proves the aggregate's input empty. Its grand total matches no date,
+    // so every date keeps its unmatched row and passes the filter.
+    let unmatched = ctx
+        .sql(
+            "SELECT l.date FROM t1 l
+             LEFT JOIN (
+                SELECT 'x' AS tag, COUNT(*) AS n FROM no_files WHERE false GROUP BY ROLLUP (num)
+             ) r ON l.num = r.n
+             WHERE r.tag IS NULL OR l.date = '2023-01-01'",
+        )
+        .await?
+        .into_optimized_plan()?;
+    ctx.register_date_mv("empty_total", unmatched)?;
+    let targets = "SELECT DISTINCT target FROM mv_dependencies('empty_total')";
+    assert_eq!(ctx.sql(targets).await?.count().await?, 6);
+
+    // Every date was built before feed B is rewritten, so the rewrite makes all of them stale.
+    let built = SystemTime::now() + Duration::from_secs(60);
+    let dates = [
+        "2023-01-01",
+        "2023-01-02",
+        "2023-01-03",
+        "2024-12-04",
+        "2024-12-05",
+        "2024-12-06",
+    ];
+    for date in dates {
+        let dir = ctx._dir.path().join(format!("mv/date={date}"));
+        std::fs::create_dir_all(&dir)?;
+        File::create(dir.join("part.parquet"))?.set_modified(built)?;
+    }
+    let stale = "SELECT target FROM stale_files('data_key_raw') WHERE is_stale";
+    assert_eq!(ctx.sql(stale).await?.count().await?, 0);
+    File::open(ctx._dir.path().join("rates/feed=B/part.csv"))?
+        .set_modified(built + Duration::from_secs(60))?;
+    assert_eq!(ctx.sql(stale).await?.count().await?, dates.len());
+    Ok(())
+}
+
 // Integration tests exercise ObjectStoreRowMetadataSource's production partition guard.
 #[tokio::test]
 async fn mixed_filter_dependencies() -> Result<()> {
@@ -249,26 +416,11 @@ async fn mixed_filter_dependencies() -> Result<()> {
     ])
     .build()?;
 
-    let register_mv = |name: &'static str, query| -> Result<()> {
-        let mv = MaterializedListingTable::try_new(MaterializedListingConfig {
-            table_path: ListingTableUrl::parse("file:///mv/")?,
-            query,
-            options: Some(MaterializedListingOptions {
-                file_extension: ".parquet".into(),
-                format: Arc::<ParquetFormat>::default(),
-                table_partition_cols: vec!["date".into()],
-                file_sort_order: vec![],
-            }),
-        })?;
-        ctx.register_table(name, Arc::new(mv))?;
-        Ok(())
-    };
-
     for (name, query, second_source) in [
         ("ordinary", union, "trades_v3"),
         ("pushed", LogicalPlan::TableScan(scan), "trades_v2"),
     ] {
-        register_mv(name, query)?;
+        ctx.register_date_mv(name, query)?;
         let batches = ctx
             .sql(&format!(
                 "SELECT target, source_uri FROM mv_dependencies('{name}') ORDER BY target"
@@ -295,7 +447,7 @@ async fn mixed_filter_dependencies() -> Result<()> {
         )
         .await?
         .into_unoptimized_plan();
-    register_mv("unmatched", outer)?;
+    ctx.register_date_mv("unmatched", outer)?;
     assert_eq!(
         ctx.sql("SELECT DISTINCT target FROM mv_dependencies('unmatched')")
             .await?
@@ -314,7 +466,7 @@ async fn mixed_filter_dependencies() -> Result<()> {
         )
         .await?
         .into_unoptimized_plan();
-    register_mv("above_join", above_join)?;
+    ctx.register_date_mv("above_join", above_join)?;
     let targets = ctx
         .sql("SELECT DISTINCT target FROM mv_dependencies('above_join') ORDER BY target")
         .await?
@@ -337,7 +489,7 @@ async fn mixed_filter_dependencies() -> Result<()> {
         .sql("SELECT CAST(sip_timestamp AS DATE) AS date FROM trades_v2")
         .await?
         .into_unoptimized_plan();
-    register_mv("required_key", required)?;
+    ctx.register_date_mv("required_key", required)?;
     let err = ctx
         .sql("SELECT * FROM mv_dependencies('required_key')")
         .await
