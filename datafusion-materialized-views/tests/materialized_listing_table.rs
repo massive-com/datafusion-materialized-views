@@ -267,13 +267,6 @@ async fn join_dependencies() -> Result<()> {
             "rates",
             12,
         ),
-        // Once optimized, the scan of rates holds this filter and no longer projects `feed`.
-        (
-            "pushed",
-            "SELECT l.date FROM t1 l CROSS JOIN rates r WHERE r.feed = 'A'",
-            "rates",
-            12,
-        ),
         // An unused cross join input is not a dependency,
         (
             "unused",
@@ -322,6 +315,21 @@ async fn join_dependencies() -> Result<()> {
             assert_eq!(count, pairs, "{mv}");
         }
     }
+
+    // A subplan optimized on its own holds its filter inside the scan. Tracing which
+    // columns the query reads must keep `feed`, which only that filter uses.
+    let filtered = ctx
+        .sql("SELECT * FROM rates WHERE feed = 'A'")
+        .await?
+        .into_optimized_plan()?;
+    let pushed = LogicalPlanBuilder::from(ctx.table("t1").await?.into_unoptimized_plan())
+        .cross_join(filtered)?
+        .project(vec![col("t1.date")])?
+        .build()?;
+    ctx.register_date_mv("pushed", pushed)?;
+    let pairs = "SELECT DISTINCT target, source_uri FROM mv_dependencies('pushed')
+                 WHERE source_table_name = 'rates'";
+    assert_eq!(ctx.sql(pairs).await?.count().await?, 12);
 
     // The optimizer proves the aggregate's input empty. Its grand total matches no date,
     // so every date keeps its unmatched row and passes the filter.

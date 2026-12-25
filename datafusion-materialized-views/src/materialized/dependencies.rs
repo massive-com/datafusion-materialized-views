@@ -51,8 +51,9 @@ use datafusion_common::{
     Column as DFColumn, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::{
-    col, lit, utils::split_conjunction, Expr, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
-    TableScan, TableScanBuilder,
+    col, lit,
+    utils::{conjunction, split_conjunction},
+    Expr, Filter, Join, JoinType, LogicalPlan, LogicalPlanBuilder, TableScan, TableScanBuilder,
 };
 use datafusion_functions::string::expr_fn::{concat, concat_ws};
 use datafusion_functions_aggregate::array_agg::array_agg;
@@ -539,6 +540,9 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
     let has_cross_join =
         plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(join) if is_cross_join(join))))?;
     let plan = if has_cross_join {
+        // A filter inside a scan may read columns that nothing else uses. Lift it out
+        // first, or the trace would leave the scan without the columns its filter reads.
+        let plan = plan.transform_up(lift_scan_filters)?.data;
         OptimizeProjections::new()
             .rewrite(plan, &OptimizerContext::new())?
             .data
@@ -551,6 +555,27 @@ fn pushdown_projection_inexact(plan: LogicalPlan, indices: &HashSet<usize>) -> R
         Pruning::Standalone
     };
     prune_plan(plan, indices, mode)
+}
+
+/// Moves the filters of a scan into a `Filter` above it, which pruning treats the same way.
+/// Filters that pruning cannot resolve inside their scan stay there and fail as before.
+fn lift_scan_filters(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    let LogicalPlan::TableScan(scan) = &plan else {
+        return Ok(Transformed::no(plan));
+    };
+    let resolves = |filter: &Expr| expr_is_relevant(filter, &HashSet::new(), &plan).is_ok();
+    let predicate = match conjunction(scan.filters.iter().cloned()) {
+        Some(predicate) if scan.filters.iter().all(resolves) => predicate,
+        _ => return Ok(Transformed::no(plan)),
+    };
+
+    let unfiltered = TableScanBuilder::from(scan.clone())
+        .with_filters(vec![])
+        .build()
+        .map(LogicalPlan::TableScan)?;
+    Filter::try_new(predicate, Arc::new(unfiltered))
+        .map(LogicalPlan::Filter)
+        .map(Transformed::yes)
 }
 
 /// What `prune_plan` may drop from the plan it walks.
@@ -748,19 +773,6 @@ fn prune_plan(plan: LogicalPlan, indices: &HashSet<usize>, mode: Pruning) -> Res
             }))
         }
         LogicalPlan::TableScan(ref scan) => {
-            // A pushed filter may read columns the scan does not project. Resolve
-            // it against the whole table, then restore the columns the scan returned.
-            if has_join && !scan.filters.is_empty() && scan.projection.is_some() {
-                let full = TableScanBuilder::from(scan.clone())
-                    .with_projection(None)
-                    .build()?;
-                let projection = Projection::new_from_schema(
-                    Arc::new(LogicalPlan::TableScan(full)),
-                    Arc::clone(&scan.projected_schema),
-                );
-                return prune_child(LogicalPlan::Projection(projection), indices);
-            }
-
             let mut indices = indices.clone();
             let filters = scan
                 .filters
